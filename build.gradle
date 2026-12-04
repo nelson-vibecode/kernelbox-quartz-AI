@@ -6,11 +6,18 @@ tasks.register('buildKernel', Exec) {
     group = 'kernelbox'
     description = 'Roda ./build.sh (clang) e executa o kbox_system'
     workingDir = projectDir
-    commandLine 'bash', 'build.sh'
+    commandLine 'bash', 'build.sh', 'run'
 }
 
 tasks.register('cleanKernel', Delete) {
     group = 'kernelbox'
     description = 'Apaga build/ e o binario kbox_system'
     delete 'build', 'kbox_system'
+}
+
+tasks.register('buildApps', Exec) {
+    group = 'kernelbox'
+    description = 'Compila apps/*.c para kbox_fs/bin'
+    workingDir = projectDir
+    commandLine 'bash', 'build_apps.sh'
 }

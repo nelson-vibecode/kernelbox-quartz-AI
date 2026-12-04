@@ -240,8 +240,9 @@ static int elf_validate(const uint8_t* blob, size_t len,
 // Reads the file at `path` into g_blob. Returns bytes read (>0) on success,
 // negative on error. `path` must be canonical (leading '/', no "..").
 static long ld_read_blob(const char* path, uint64_t* out_len) {
-    struct { const char* path; hvc_stat_reply out; } sr;
+    hvc_stat_req sr;
     sr.path = path;
+    sr.out.size = 0; sr.out.mode = 0;
     long rc = hvcbus_call(HVC_STAT_FILE, &sr);
     if (rc != 0) {
         lk_print("ld: stat failed: "); lk_print(path); lk_print("\n");
@@ -260,7 +261,7 @@ static long ld_read_blob(const char* path, uint64_t* out_len) {
         return -1;
     }
 
-    struct { const char* path; hvc_read_req rr; } rq;
+    hvc_read_bytes_req rq;
     rq.path = path;
     rq.rr.buf = g_blob;
     rq.rr.len = sr.out.size;
@@ -322,14 +323,13 @@ int ld_load_and_exec(const char* path) {
     }
 
     // Pass the blob and length straight to cvm_hv.c. cvm_hv.c writes
-    // it to tmp, forks, execve's, waitpid's, drains the slot page,
-    // and longjmp's back to the shell. On the normal path, this call
-    // does NOT return to us.
+    // it to tmp, forks, execve's, waitpid's and unlinks tmp. It returns 0
+    // once the child has finished (and printed its exit status).
     eipc_write_req er = { g_blob, len };
     long rc = eipc_call(0, EIPC_SYS_EXEC_BLOB, &er);
     if (rc != 0) {
         lk_print("ld: exec busy or failed\n");
         return (int)rc;
     }
-    return 0; // unreachable on the normal path
+    return 0;
 }

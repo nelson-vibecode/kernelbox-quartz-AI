@@ -43,3 +43,7 @@ build/
 .gradle/
 .idea/
 local.properties
+
+# Binarios gerados (rode ./build.sh)
+kbox_system
+kbox_fs/

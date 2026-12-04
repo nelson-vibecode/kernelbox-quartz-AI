@@ -44,6 +44,19 @@ typedef struct {
     uint32_t mode;  // 0 = regular file, 1 = dir, 2 = other
 } hvc_stat_reply;
 
+// Request layouts shared by kernel and hypervisor (single definition, so the
+// two sides can never disagree about where `out` / `rr` live).
+// The reply structs are embedded by value: the hypervisor fills them in place.
+typedef struct {
+    const char*    path;
+    hvc_stat_reply out;
+} hvc_stat_req;
+
+typedef struct {
+    const char*  path;
+    hvc_read_req rr;
+} hvc_read_bytes_req;
+
 // EIPC Interface
 long eipc_call(int mode, uint64_t num, void* req);
 void eipc_print(const char* str);

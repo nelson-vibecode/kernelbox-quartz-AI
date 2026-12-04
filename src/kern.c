@@ -17,7 +17,7 @@ static void handle_path(const char* arg, char* out, int max) {
 }
 
 int kern_main(long tty_fd) {
-    eipc_print("\n[kern] Quartz Applet Shell (1.3.02).\n");
+    eipc_print("\n[kern] Quartz Applet Shell (1.4).\n");
     eipc_print("[kern] Commands: ls, cat, ld <file>, exec <file>, exit.\n");
 
     char buf[128];
@@ -60,8 +60,7 @@ int kern_main(long tty_fd) {
         } else if (streq(cmd, "exec")) {
             if (!arg) eipc_print("usage: exec <elf>\n");
             else (void)ld_load_and_exec(arg);  // -lE
-            // on normal PIE exit, cvm_hv.c longjmps shell_resume and the
-            // loop continues from the top, as if exec returned 0 here.
+            // exec returns once the child has exited; the loop continues.
         } else if (streq(cmd, "exit")) {
             return 0;
         } else {

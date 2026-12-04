@@ -12,19 +12,20 @@
 //   3. HVC_READ_BYTES      -> blob (into the loader's static buffer)
 //   4. elf_validate(blob)  -> verdict
 //   5. EIPC_SYS_EXEC_BLOB  -> cvm_hv.c writes tmp, forks, execve, waitpid,
-//                             drains slot, longjmp back to the shell
+//                             unlinks tmp and returns to us
 //
 // "Skip the extra file load" = no HVC_STAT_FILE + HVC_READ_BYTES in
 // linkerctl, then a second pass in cvm_hv.c. The blob is read once, here.
 //
 // Returns:
-//   0                  on normal PIE completion (shell resumed via longjmp)
+//   0                  the child was spawned and has finished (exit status is
+//                      printed by the hypervisor)
 //   ELF_EINVAL  (-22)  on malformed input, unreadable path, or short read
 //   ELF_ENOEXEC (-8)   on unsupported machine / type / truncated phdrs
 //   ELF_ENOSYS  (-38)  on Stage-2 features (dynlink, ARM32, .o, interp missing)
 //
-// ld_load_and_exec does NOT return on the PIE's normal exit path.
-// It returns only when the load is refused.
+// ld_load_and_exec returns normally after the child exits; the shell loop
+// simply continues. A non-zero value means the load/exec was refused.
 
 int ld_load_and_exec(const char* path);
 

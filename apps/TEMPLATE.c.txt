@@ -1,0 +1,8 @@
+// Copie para apps/meuprograma.c e rode ./build_apps.sh
+#include "ulib.h"
+
+int main(int argc, char** argv) {
+    (void)argc; (void)argv;
+    u_print("ola!\n");
+    return 0;
+}

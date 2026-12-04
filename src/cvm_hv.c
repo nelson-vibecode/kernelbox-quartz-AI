@@ -1,202 +1,444 @@
-#include <errno.h>
+// cvm_hv.c — hipervisor do kbox SEM libc (so syscalls Linux diretas).
+// Compila com: clang -ffreestanding -nostdlib -static, sem sysroot.
+// Arquiteturas: aarch64 (alvo) e x86_64 (so para teste no PC).
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <string.h>
-#include <dirent.h>
-#include <setjmp.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <elf.h>
+#include <stddef.h>
 #include "bus.h"
 
-void kbox_main();
+void kbox_main(void);
 
-static const char* fake_root(void) { static char p[512]; if (!p[0]) { const char* h = getenv("HOME"); snprintf(p, sizeof(p), "%s/kbox_fs", h ? h : "."); } return p; }
-#define FAKE_ROOT fake_root()
+// ===================== syscalls =====================
+#if defined(__aarch64__)
+  #define NR_openat      56
+  #define NR_close       57
+  #define NR_getdents64  61
+  #define NR_lseek       62
+  #define NR_read        63
+  #define NR_write       64
+  #define NR_newfstatat  79
+  #define NR_fchmod      52
+  #define NR_mkdirat     34
+  #define NR_unlinkat    35
+  #define NR_faccessat   48
+  #define NR_exit_group  94
+  #define NR_execve      221
+  #define NR_wait4       260
+  #define NR_getpid      172
+  #define O_DIRECTORY_   040000
+  static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+      register long x8 __asm__("x8") = n;
+      register long x0 __asm__("x0") = a;
+      register long x1 __asm__("x1") = b;
+      register long x2 __asm__("x2") = c;
+      register long x3 __asm__("x3") = d;
+      register long x4 __asm__("x4") = e;
+      register long x5 __asm__("x5") = f;
+      __asm__ volatile("svc 0" : "+r"(x0)
+                       : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+      return x0;
+  }
+  static inline long sys_fork(void) { return sc6(220, 17 /*SIGCHLD*/, 0, 0, 0, 0, 0); }
+  #define ST_MODE_OFF 16   /* struct stat (asm-generic): st_mode u32 */
+  #define ST_SIZE_OFF 48   /* st_size s64 */
+  __asm__(".global _start\n_start:\n  mov x0, sp\n  and sp, x0, #-16\n  bl _hv_start\n");
+#elif defined(__x86_64__)
+  #define NR_openat      257
+  #define NR_close       3
+  #define NR_getdents64  217
+  #define NR_lseek       8
+  #define NR_read        0
+  #define NR_write       1
+  #define NR_newfstatat  262
+  #define NR_fchmod      91
+  #define NR_mkdirat     258
+  #define NR_unlinkat    263
+  #define NR_faccessat   269
+  #define NR_exit_group  231
+  #define NR_execve      59
+  #define NR_wait4       61
+  #define NR_getpid      39
+  #define O_DIRECTORY_   0200000
+  static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+      long r;
+      register long r10 __asm__("r10") = d;
+      register long r8  __asm__("r8")  = e;
+      register long r9  __asm__("r9")  = f;
+      __asm__ volatile("syscall" : "=a"(r)
+                       : "0"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                       : "rcx", "r11", "memory");
+      return r;
+  }
+  static inline long sys_fork(void) { return sc6(57, 0, 0, 0, 0, 0, 0); }
+  #define ST_MODE_OFF 24
+  #define ST_SIZE_OFF 48
+  __asm__(".global _start\n_start:\n  mov %rsp, %rdi\n  and $-16, %rsp\n  call _hv_start\n");
+#else
+  #error "arquitetura nao suportada (use aarch64)"
+#endif
 
-// --- Stage-1 PIE state (kernel-side shell resume + process lock) ---
-static jmp_buf        shell_resume;
-static volatile int   process_lock;   // 0 = shell owns shell_resume, 1 = PIE running
+#define AT_FDCWD   (-100)
+#define O_RDONLY_  0
+#define O_WRONLY_  1
+#define O_CREAT_   0100
+#define O_EXCL_    0200
+#define AT_REMOVEDIR_ 0x200
 
-// PIE teardown: auto-cancel, flush, release spinlock, jump to shell.
-// Called from EXEC_BLOB's entry-return path, or from EXEC_CANCEL.
-// TODO 1.4: replace munmap with mmb_reclaim (region-granular, §XIV).
-static void pie_teardown(void* mapped_base, size_t mapped_len) {
-    // 1. auto-cancel: any pending EIPC from the PIE is dropped here.
-    //    Stage-1 has no EIPC queue for the PIE (it talks back synchronously),
-    //    so this is a no-op placeholder that Stage-2 fills in when PIE
-    //    requests become async. Kept as a named step so the invariant
-    //    "auto-cancel on exit" is visible in code, not just prose.
-    // 2. flush: munmap the mapped image.
-    if (mapped_base && mapped_len) munmap(mapped_base, mapped_len);
-    // 3. process spinlock: other processes spin (they see process_lock==0
-    //    and race for it); linkerctl idles (it is not on this stack).
-    process_lock = 0;
-    // 4. jump to shell normally. longjmp skips linkerctl's frame entirely.
-    longjmp(shell_resume, 1);
+#define EPERM_   1
+#define ENOENT_  2
+#define EINTR_   4
+#define EIO_     5
+#define EAGAIN_  11
+#define ENOMEM_  12
+#define EEXIST_  17
+#define EINVAL_  22
+
+#define S_IFMT_  0170000
+#define S_IFREG_ 0100000
+#define S_IFDIR_ 0040000
+
+static inline long sc3(long n, long a, long b, long c) { return sc6(n, a, b, c, 0, 0, 0); }
+
+// ===================== libc minima =====================
+void* memset(void* d, int c, size_t n) {
+    unsigned char* p = d; while (n--) { *p++ = (unsigned char)c; __asm__ volatile("" ::: "memory"); } return d;
+}
+void* memcpy(void* d, const void* s, size_t n) {
+    unsigned char* a = d; const unsigned char* b = s;
+    while (n--) { *a++ = *b++; __asm__ volatile("" ::: "memory"); } return d;
+}
+void* memmove(void* d, const void* s, size_t n) {
+    unsigned char* a = d; const unsigned char* b = s;
+    if (a < b) { while (n--) { *a++ = *b++; __asm__ volatile("" ::: "memory"); } }
+    else { a += n; b += n; while (n--) { *--a = *--b; __asm__ volatile("" ::: "memory"); } }
+    return d;
+}
+int memcmp(const void* x, const void* y, size_t n) {
+    const unsigned char* a = x; const unsigned char* b = y;
+    while (n--) { if (*a != *b) return *a - *b; a++; b++; } return 0;
 }
 
-// Resume helper called from kern.c. kern.c is freestanding, so setjmp
-// must live here. Returns only on refusal (never on normal PIE exit).
+static size_t h_strlen(const char* s) { size_t n = 0; while (s[n]) n++; return n; }
+static int h_streq(const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static int h_strcmp(const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return (unsigned char)*a - (unsigned char)*b; }
+static int h_startswith(const char* s, const char* p) { while (*p) { if (*s++ != *p++) return 0; } return 1; }
 
-static long do_stat_file(const char* path, hvc_stat_reply* out) {
+// Concatena strings em dst (cap bytes). Retorna 0 ok, -1 se truncar.
+static int h_cat(char* dst, size_t cap, const char* a, const char* b) {
+    size_t i = 0;
+    while (*a) { if (i + 1 >= cap) return -1; dst[i++] = *a++; }
+    while (b && *b) { if (i + 1 >= cap) return -1; dst[i++] = *b++; }
+    dst[i] = 0; return 0;
+}
+
+// ===================== saida =====================
+static void out_n(int fd, const char* s, size_t n) {
+    while (n) {
+        long r = sc3(NR_write, fd, (long)s, (long)n);
+        if (r == -EINTR_) continue;
+        if (r <= 0) return;
+        s += r; n -= (size_t)r;
+    }
+}
+static void out(const char* s) { out_n(1, s, h_strlen(s)); }
+static void err(const char* s) { out_n(2, s, h_strlen(s)); }
+static void out_int(long v) {
+    char b[24]; int i = 23; b[i] = 0;
+    int neg = v < 0; unsigned long u = neg ? -(unsigned long)v : (unsigned long)v;
+    do { b[--i] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (neg) b[--i] = '-';
+    out(&b[i]);
+}
+
+// ===================== ambiente =====================
+static char** g_envp;
+
+static const char* h_getenv(const char* name) {
+    size_t n = h_strlen(name);
+    if (!g_envp) return NULL;
+    for (char** e = g_envp; *e; e++) {
+        if (h_startswith(*e, name) && (*e)[n] == '=') return *e + n + 1;
+    }
+    return NULL;
+}
+
+// ===================== fake root =====================
+static char g_root[512];
+
+static const char* fake_root(void) {
+    static char dflt[512];
+    if (g_root[0]) return g_root;
+    if (!dflt[0]) {
+        const char* h = h_getenv("HOME");
+        h_cat(dflt, sizeof(dflt), h ? h : ".", "/kbox_fs");
+    }
+    return dflt;
+}
+#define FAKE_ROOT fake_root()
+
+static const char* const k_mounts[] = {
+    "/system", "/dev", "/lib", "/boot", "/apex", "/etc", "/proc", "/sys", NULL
+};
+
+static int is_mounted_path(const char* path) {
+    for (int i = 0; k_mounts[i]; i++) {
+        size_t n = h_strlen(k_mounts[i]);
+        if (h_startswith(path, k_mounts[i]) && (path[n] == '/' || path[n] == 0)) return 1;
+    }
+    return 0;
+}
+
+static int path_has_dotdot(const char* p) {
+    for (const char* s = p; *s; ) {
+        while (*s == '/') s++;
+        const char* e = s;
+        while (*e && *e != '/') e++;
+        if (e - s == 2 && s[0] == '.' && s[1] == '.') return 1;
+        s = e;
+    }
+    return 0;
+}
+
+static int build_full(const char* path, char* full, size_t cap) {
+    if (!path || path[0] != '/' || path_has_dotdot(path)) return -1;
+    if (h_streq(path, "/")) return h_cat(full, cap, FAKE_ROOT, NULL);
+    return h_cat(full, cap, FAKE_ROOT, path);
+}
+
+// ===================== arquivos =====================
+static long h_open(const char* path, int flags, int mode) {
+    return sc6(NR_openat, AT_FDCWD, (long)path, flags, mode, 0, 0);
+}
+// Retorna 0 e preenche mode/size; negativo em erro.
+static long h_stat(const char* path, uint32_t* mode, uint64_t* size) {
+    uint8_t st[256];
+    long r = sc6(NR_newfstatat, AT_FDCWD, (long)path, (long)st, 0, 0, 0);
+    if (r < 0) return r;
+    uint32_t m = 0; uint64_t s = 0;
+    memcpy(&m, st + ST_MODE_OFF, 4);
+    memcpy(&s, st + ST_SIZE_OFF, 8);
+    *mode = m; *size = s;
+    return 0;
+}
+
+static long do_stat_file(const char* path, hvc_stat_reply* out_r) {
     char full[512];
-    if (strcmp(path, "/") == 0) snprintf(full, sizeof(full), "%s", FAKE_ROOT);
-    else snprintf(full, sizeof(full), "%s%s", FAKE_ROOT, path);
-
-    struct stat st;
-    if (stat(full, &st) != 0) return -1;
-    out->size = (uint64_t)st.st_size;
-    out->mode = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : 2;
+    uint32_t m; uint64_t sz;
+    if (build_full(path, full, sizeof(full)) != 0) return -1;
+    if (h_stat(full, &m, &sz) != 0) {
+        if (!is_mounted_path(path) || h_stat(path, &m, &sz) != 0) return -1;
+    }
+    out_r->size = sz;
+    uint32_t t = m & S_IFMT_;
+    out_r->mode = (t == S_IFREG_) ? 0 : (t == S_IFDIR_) ? 1 : 2;
     return 0;
 }
 
 static long do_read_bytes(const char* path, hvc_read_req* rr) {
     char full[512];
-    if (strcmp(path, "/") == 0) return -1;
-    snprintf(full, sizeof(full), "%s%s", FAKE_ROOT, path);
-
-    int fd = open(full, O_RDONLY);
+    if (h_streq(path, "/")) return -1;
+    if (build_full(path, full, sizeof(full)) != 0) return -1;
+    long fd = h_open(full, O_RDONLY_, 0);
     if (fd < 0) return -1;
-    if (rr->off) lseek(fd, (off_t)rr->off, SEEK_SET);
-    ssize_t n = read(fd, rr->buf, (size_t)rr->len);
-    close(fd);
-    if (n < 0) return -1;
-    rr->nread = (uint64_t)n;
+    if (rr->off && sc3(NR_lseek, fd, (long)rr->off, 0) < 0) { sc3(NR_close, fd, 0, 0); return -1; }
+    uint8_t* dst = (uint8_t*)rr->buf;
+    uint64_t got = 0;
+    while (got < rr->len) {
+        long n = sc3(NR_read, fd, (long)(dst + got), (long)(rr->len - got));
+        if (n == -EINTR_) continue;
+        if (n < 0) { sc3(NR_close, fd, 0, 0); return -1; }
+        if (n == 0) break;
+        got += (uint64_t)n;
+    }
+    sc3(NR_close, fd, 0, 0);
+    rr->nread = got;
     return 0;
 }
 
-// Stage-1 PIE execution: map the blob (already in kernel memory via EIPC),
-// jump to entry using bionic primitives. Blob is ET_EXEC or ET_DYN.
-static long do_exec_blob(const void* blob, uint64_t len) {
-    if (process_lock) return -EAGAIN;
+// ls: ordenado, sem arquivos ocultos.
+#define LS_MAX_ENT 1024
+#define LS_NAME_BUF (64 * 1024)
+static char  ls_names[LS_NAME_BUF];
+static char* ls_ptrs[LS_MAX_ENT];
+static uint8_t ls_dbuf[4096];
 
-    // Note: we are given a kernel-side blob pointer. It points into kernel
-    // .bss (linkerctl's static buffer). We copy it into a fresh anon map so
-    // the PIE can have its own address space for the segments. Stage-1:
-    // single segment copy is enough because execldr validated e_phoff bounds,
-    // and we are trusting the ELF to have a contiguous first PT_LOAD at
-    // offset 0 (true for every Android toolchain output).
-    //
-    // Stage-2 will parse phdrs and map each PT_LOAD at its p_vaddr.
-
-    // Read entry from the blob (already validated).
-    const uint8_t* p = (const uint8_t*)blob;
-    uint16_t e_type    = (uint16_t)p[16] | ((uint16_t)p[17] << 8);
-    uint64_t e_entry   = 0;
-    for (int i = 0; i < 8; i++) e_entry |= ((uint64_t)p[24 + i]) << (i * 8);
-
-    // For ET_EXEC: map at a fixed high address. For ET_DYN: map anonymous
-    // and compute load bias. Stage-1 uses the simple path: MAP_ANON whole
-    // blob, memcpy, then jump to base + (entry - page_align(entry)).
-    // We do not honor p_vaddr for ET_EXEC (Stage-1 simplification; refuses
-    // any ET_EXEC whose e_entry doesn't match a writable anon map — i.e.,
-    // Stage-1 executes PIEs by design, and ET_EXEC passes only because
-    // execldr accepted it. cvm_hv tolerates ET_EXEC if entry is < blob_len.
-    if (e_type == ET_EXEC && e_entry >= len) {
-        return -ENOEXEC; // ET_EXEC with out-of-blob entry: stage-2 feature
+static long do_list_dir(const char* path) {
+    char full[512];
+    if (build_full(path, full, sizeof(full)) != 0) goto fail;
+    long fd = h_open(full, O_RDONLY_ | O_DIRECTORY_, 0);
+    if (fd < 0) goto fail;
+    size_t cnt = 0, used = 0;
+    for (;;) {
+        long n = sc3(NR_getdents64, fd, (long)ls_dbuf, sizeof(ls_dbuf));
+        if (n == -EINTR_) continue;
+        if (n <= 0) break;
+        for (long off = 0; off < n; ) {
+            uint16_t reclen; memcpy(&reclen, ls_dbuf + off + 16, 2);
+            const char* name = (const char*)(ls_dbuf + off + 19);
+            size_t l = h_strlen(name);
+            if (name[0] != '.' && cnt < LS_MAX_ENT && used + l + 1 <= LS_NAME_BUF) {
+                memcpy(ls_names + used, name, l + 1);
+                ls_ptrs[cnt++] = ls_names + used;
+                used += l + 1;
+            }
+            if (reclen == 0) break;
+            off += reclen;
+        }
     }
-
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    size_t map_len = (size_t)len;
-    // round up to page
-    map_len = (map_len + page - 1) & ~(page - 1);
-
-    void* base = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return -ENOMEM;
-    memcpy(base, blob, (size_t)len);
-
-    // mprotect to RX for ET_EXEC (its segments are already at their vaddrs
-    // conceptually inside the blob). For ET_DYN, the whole blob is R+X with
-    // data segments handled by the PIE's own relocations at runtime (which
-    // work because the PIE was built PIE and its relocs are self-relative).
-    // Stage-1: R+X the whole map. It's not W^X-safe for data segments,
-    // but Stage-1 is single-PIE and the PIE trusts itself.
-    if (mprotect(base, map_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(base, map_len);
-        return -EPERM;
+    sc3(NR_close, fd, 0, 0);
+    for (size_t i = 1; i < cnt; i++) {            // insertion sort
+        char* k = ls_ptrs[i]; size_t j = i;
+        while (j > 0 && h_strcmp(ls_ptrs[j - 1], k) > 0) { ls_ptrs[j] = ls_ptrs[j - 1]; j--; }
+        ls_ptrs[j] = k;
     }
-
-    // Entry point: for ET_DYN, entry is an offset from load base; base is
-    // the mmap return. For ET_EXEC, entry is absolute but we've placed the
-    // blob at `base`, so we treat entry as an offset into blob if it's within
-    // [0, len), else refuse above. This is the Stage-1 "PIE in kernel" trick.
-    void (*entry_fn)(void) = (void (*)(void))((uintptr_t)base + (uintptr_t)e_entry);
-
-    process_lock = 1;
-
-    // Save a resume point here so that even if the PIE returns normally
-    // (rather than via EIPC_SYS_EXEC_CANCEL), we still unwind to the shell.
-    // We use a per-exec setjmp distinct from shell_resume so the shell's
-    // resume point stays stable across multiple execs.
-    jmp_buf pie_return;
-    if (setjmp(pie_return) == 0) {
-        entry_fn();
-        // PIE returned normally — fall through to teardown.
-    }
-    pie_teardown(base, map_len);
-    return 0; // unreachable (pie_teardown longjmps)
+    for (size_t i = 0; i < cnt; i++) { out(ls_ptrs[i]); out("\n"); }
+    return 0;
+fail:
+    out("ls: cannot access '"); out(path ? path : "(null)"); out("'\n");
+    return -1;
 }
 
+static long do_read_file(const char* path) {
+    char full[512];
+    if (!path || h_streq(path, "/")) return -1;
+    if (build_full(path, full, sizeof(full)) != 0) {
+        out("cat: "); out(path); out(": Invalid path\n"); return -1;
+    }
+    long fd = h_open(full, O_RDONLY_, 0);
+    if (fd < 0) { out("cat: "); out(path); out(": No such file\n"); return -1; }
+    char buf[512];
+    for (;;) {
+        long n = sc3(NR_read, fd, (long)buf, sizeof(buf));
+        if (n == -EINTR_) continue;
+        if (n <= 0) break;
+        out_n(1, buf, (size_t)n);
+    }
+    sc3(NR_close, fd, 0, 0);
+    return 0;
+}
+
+// ===================== exec =====================
+static volatile int process_lock;
+
+static int tmp_dir(char* dst, size_t cap) {
+    const char* t = h_getenv("TMPDIR");
+    if (t && *t) return h_cat(dst, cap, t, NULL);
+    const char* p = h_getenv("PREFIX");
+    if (p && *p) {
+        char cand[512];
+        if (h_cat(cand, sizeof(cand), p, "/tmp") == 0 &&
+            sc3(NR_faccessat, AT_FDCWD, (long)cand, 2 /*W_OK*/) == 0)
+            return h_cat(dst, cap, cand, NULL);
+    }
+    const char* tm = "/data/data/com.termux/files/usr/tmp";
+    if (sc3(NR_faccessat, AT_FDCWD, (long)tm, 2) == 0) return h_cat(dst, cap, tm, NULL);
+    return h_cat(dst, cap, "/tmp", NULL);
+}
+
+static long do_exec_blob(const void* blob, uint64_t len) {
+    if (process_lock) return -EAGAIN_;
+    if (!blob || len == 0) return -EINVAL_;
+
+    char dir[512], tmp[600];
+    if (tmp_dir(dir, sizeof(dir)) != 0) return -EINVAL_;
+
+    // nome unico: <dir>/kbox_exec_<pid>_<n>, criado com O_EXCL
+    long fd = -1;
+    long pid_self = sc3(NR_getpid, 0, 0, 0);
+    for (int attempt = 0; attempt < 100; attempt++) {
+        char num[24]; int i = 23; num[i] = 0;
+        unsigned long u = (unsigned long)pid_self * 1000UL + (unsigned long)attempt;
+        do { num[--i] = (char)('0' + u % 10); u /= 10; } while (u);
+        char name[64];
+        h_cat(name, sizeof(name), "/kbox_exec_", &num[i]);
+        if (h_cat(tmp, sizeof(tmp), dir, name) != 0) return -EINVAL_;
+        fd = h_open(tmp, O_WRONLY_ | O_CREAT_ | O_EXCL_, 0700);
+        if (fd >= 0 || fd != -EEXIST_) break;
+    }
+    if (fd < 0) return fd;
+
+    const uint8_t* p = (const uint8_t*)blob;
+    uint64_t left = len;
+    while (left) {
+        long n = sc3(NR_write, fd, (long)p, (long)left);
+        if (n == -EINTR_) continue;
+        if (n < 0) { sc3(NR_close, fd, 0, 0); sc3(NR_unlinkat, AT_FDCWD, (long)tmp, 0); return n; }
+        p += n; left -= (uint64_t)n;
+    }
+    long fr = sc3(NR_fchmod, fd, 0700, 0);
+    sc3(NR_close, fd, 0, 0);   // fechar antes do execve (ETXTBSY)
+    if (fr < 0) { sc3(NR_unlinkat, AT_FDCWD, (long)tmp, 0); return fr; }
+
+    process_lock = 1;
+    long pid = sys_fork();
+    if (pid < 0) {
+        sc3(NR_unlinkat, AT_FDCWD, (long)tmp, 0);
+        process_lock = 0;
+        return pid;
+    }
+    if (pid == 0) {
+        char* argv[] = { tmp, NULL };
+        long e = sc3(NR_execve, (long)tmp, (long)argv, (long)g_envp);
+        err("[CVMpipe] execve failed (errno "); 
+        { char b[24]; int i = 23; b[i] = 0; unsigned long u = (unsigned long)(-e);
+          do { b[--i] = (char)('0' + u % 10); u /= 10; } while (u); err(&b[i]); }
+        err(")\n");
+        sc3(NR_exit_group, 127, 0, 0);
+        for (;;) {}
+    }
+
+    int status = 0;
+    long w;
+    while ((w = sc6(NR_wait4, pid, (long)&status, 0, 0, 0, 0)) == -EINTR_) {}
+    sc3(NR_unlinkat, AT_FDCWD, (long)tmp, 0);
+    process_lock = 0;
+
+    if (w < 0)                         out("[CVMpipe] wait failed\n");
+    else if ((status & 0x7f) == 0)   { out("[CVMpipe] exited with status "); out_int((status >> 8) & 0xff); out("\n"); }
+    else                             { out("[CVMpipe] killed by signal "); out_int(status & 0x7f); out("\n"); }
+    return 0;
+}
+
+// ===================== barramento =====================
 long cvm_trap_bus(int mode, uint64_t num, void* req) {
     if (mode == 0) { // SVCIN (Kernel -> Hypervisor)
         switch (num) {
             case EIPC_SYS_WRITE: {
                 const eipc_write_req* r = (const eipc_write_req*)req;
                 if (!r || !r->ptr) return -1;
-                return write(1, r->ptr, (size_t)r->len);
+                return sc3(NR_write, 1, (long)r->ptr, (long)r->len);
             }
             case HVC_CHROOT: {
                 const char* path = (const char*)req;
-                mkdir(FAKE_ROOT, 0755);  // create fake root if missing
-                printf("[CVMpipe] Fake chroot initialized at %s\n", path);
+                g_root[0] = 0;
+                if (path && path[0] == '/' && !path_has_dotdot(path) &&
+                    h_strlen(path) < sizeof(g_root)) {
+                    long r = sc3(NR_mkdirat, AT_FDCWD, (long)path, 0755);
+                    if (r == 0 || r == -EEXIST_) {
+                        uint32_t m; uint64_t sz;
+                        if (h_stat(path, &m, &sz) == 0 && (m & S_IFMT_) == S_IFDIR_)
+                            h_cat(g_root, sizeof(g_root), path, NULL);
+                    }
+                }
+                if (!g_root[0]) sc3(NR_mkdirat, AT_FDCWD, (long)FAKE_ROOT, 0755);
+                out("[CVMpipe] Fake chroot initialized at "); out(FAKE_ROOT); out("\n");
                 return 0;
             }
             case HVC_MOUNT: {
                 const char* path = (const char*)req;
-                printf("[CVMpipe] Mounted %s\n", path);
+                out("[CVMpipe] Mounted "); out(path); out("\n");
                 return 0;
             }
-            case HVC_LIST_DIR: { //Something's wrong here. could this be the isse?? - Finn
-                const char* path = (const char*)req;
-                char full_path[512];
-                if (strcmp(path, "/") == 0) snprintf(full_path, sizeof(full_path), "%s", FAKE_ROOT);
-                else snprintf(full_path, sizeof(full_path), "%s%s", FAKE_ROOT, path);
-                DIR* dir = opendir(full_path);
-                if (!dir) { printf("ls: cannot access '%s'\n", path); return -1; }
-                struct dirent* entry;
-                while ((entry = readdir(dir)) != NULL) {
-                    if (entry->d_name[0] == '.') continue;
-                    printf("%s\n", entry->d_name);
-                }
-                closedir(dir);
-                return 0;
-            }
-            case HVC_READ_FILE: {
-                const char* path = (const char*)req;
-                char full_path[512];
-                if (strcmp(path, "/") == 0) return -1;
-                snprintf(full_path, sizeof(full_path), "%s%s", FAKE_ROOT, path);
-                FILE* f = fopen(full_path, "r");
-                if (!f) { printf("cat: %s: No such file\n", path); return -1; }
-                char line[256];
-                while (fgets(line, sizeof(line), f)) printf("%s", line);
-                fclose(f);
-                return 0;
-            }
+            case HVC_LIST_DIR:   return do_list_dir((const char*)req);
+            case HVC_READ_FILE:  return do_read_file((const char*)req);
             case HVC_STAT_FILE: {
-                struct { const char* path; hvc_stat_reply* out; }* r = req;
-                if (!r || !r->path || !r->out) return -1;
-                return do_stat_file(r->path, r->out);
+                hvc_stat_req* r = (hvc_stat_req*)req;
+                if (!r || !r->path) return -1;
+                return do_stat_file(r->path, &r->out);
             }
             case HVC_READ_BYTES: {
-                struct { const char* path; hvc_read_req* rr; }* r = req;
-                if (!r || !r->path || !r->rr) return -1;
-                return do_read_bytes(r->path, r->rr);
+                hvc_read_bytes_req* r = (hvc_read_bytes_req*)req;
+                if (!r || !r->path) return -1;
+                return do_read_bytes(r->path, &r->rr);
             }
             case EIPC_SYS_EXEC_BLOB: {
                 const eipc_write_req* r = (const eipc_write_req*)req;
@@ -204,28 +446,28 @@ long cvm_trap_bus(int mode, uint64_t num, void* req) {
                 return do_exec_blob(r->ptr, r->len);
             }
             case EIPC_SYS_EXEC_CANCEL:
-                // auto-cancel path: PIE called _exit via the EIPC cancel trap.
-                // pie_teardown needs the mapping; Stage-1 keeps it in a static
-                // so the cancel path (which has no args) can find it.
-                // See do_exec_blob: `base` and `map_len` must be stashed.
-                // (Kept as a Stage-1 TODO: stash in static globals; the normal
-                // path via pie_return handles it without this opcode.)
                 return 0;
             case EIPC_SYS_EXIT:
-                exit(0);
+                sc3(NR_exit_group, 0, 0, 0);
+                for (;;) {}
             default:
                 return -1;
         }
     } else if (mode == 1) { // SVCOUT (Hypervisor -> Kernel)
         char* buf = (char*)req;
-        ssize_t ret = read(0, buf, 1);
-        return (long)ret;
+        long r;
+        while ((r = sc3(NR_read, 0, (long)buf, 1)) == -EINTR_) {}
+        return r;
     }
     return -1;
 }
 
-int main() {
-    printf("[CVMpipe] Quartz 1.3.02 Hypervisor (ELF Loader v1.0.0 Stage-1)\n");
+// ===================== entrada =====================
+__attribute__((used, noreturn)) void _hv_start(long* sp) {
+    long argc = sp[0];
+    g_envp = (char**)(sp + 1 + argc + 1);
+    out("[CVMpipe] Quartz 1.4 Hypervisor (ELF Loader v1.0.0 Stage-1)\n");
     kbox_main();
-    return 0;
+    sc3(NR_exit_group, 0, 0, 0);
+    for (;;) {}
 }
