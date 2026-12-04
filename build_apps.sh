@@ -18,7 +18,7 @@ fi
 
 for n in "${names[@]}"; do
     echo "[*] apps/$n.c -> $OUT/$n"
-    $CC $CFLAGS $LDFLAGS -Iapps "apps/$n.c" -o "$OUT/$n"
+    $CC $CFLAGS -Iapps -Ilibc/include $LDFLAGS "apps/$n.c" -o "$OUT/$n"
     chmod 755 "$OUT/$n"
 done
 echo "[+] Pronto. No kern: exec bin/<nome>"
