@@ -16,9 +16,13 @@ static void handle_path(const char* arg, char* out, int max) {
     out[j] = 0;
 }
 
+void gui_main(void);
+
 int kern_main(long tty_fd) {
     eipc_print("\n[kern] Quartz Applet Shell (1.4).\n");
-    eipc_print("[kern] Commands: ls, cat, ld <file>, exec <file>, exit.\n");
+    eipc_print("[kern] Commands: ls, cat, ld <file>, exec <file>, gui, exit.\n");
+
+    gui_main();   // entra direto no Quartz OS
 
     char buf[128];
     int pos = 0;
@@ -61,6 +65,8 @@ int kern_main(long tty_fd) {
             if (!arg) eipc_print("usage: exec <elf>\n");
             else (void)ld_load_and_exec(arg);  // -lE
             // exec returns once the child has exited; the loop continues.
+        } else if (streq(cmd, "gui")) {
+            gui_main();
         } else if (streq(cmd, "exit")) {
             return 0;
         } else {

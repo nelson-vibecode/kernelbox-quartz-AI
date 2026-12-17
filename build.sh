@@ -27,6 +27,10 @@ echo "[+] Build complete: ./$TARGET"
 
 if [ "${1:-}" = "run" ]; then
     echo "-----------------------------------------"
-    ./"$TARGET" || true
+    # O Android nao executa arquivos de AndroidIDEProjects: roda a copia na home
+    cp "$TARGET" "$HOME/$TARGET"
+    chmod +x "$HOME/$TARGET"
+    export DISPLAY="${DISPLAY:-127.0.0.1:0}"
+    (cd "$HOME" && ./"$TARGET") || true
     echo "-----------------------------------------"
 fi

@@ -146,7 +146,11 @@ static int elf_validate(const uint8_t* blob, size_t len,
     out->machine = rd16(blob + 18);
     out->entry   = rd64(blob + 24);
 
+#if defined(__x86_64__)
+    if (out->machine != EM_X86_64) {
+#else
     if (out->machine != EM_AARCH64) {
+#endif
         if (out->machine == EM_ARM) {
             out->err = ELF_ENOSYS; out->reason = "stage-2: ARM32 (Legacy Floor)";
         } else if (out->machine == EM_X86_64) {
@@ -219,12 +223,15 @@ static int elf_validate(const uint8_t* blob, size_t len,
     // No interp (musl static-pie): accepted, no stat.
     if (out->has_interp) {
         // build a stat request the same way ld_read_blob does
-        struct { const char* path; hvc_stat_reply out; } sr;
+        // O interpretador (ex.: /system/bin/linker64) e do Android de verdade,
+        // nao do kbox_fs: confere no caminho real, ou o execve falha com ENOENT.
+        hvc_stat_req sr;
         sr.path = out->interp;
-        long rc = hvcbus_call(HVC_STAT_FILE, &sr);
+        sr.out.size = 0; sr.out.mode = 0;
+        long rc = hvcbus_call(HVC_STAT_REAL, &sr);
         if (rc != 0) {
             out->err = ELF_ENOEXEC;
-            out->reason = "stage-1: PT_INTERP not found under FAKE_ROOT";
+            out->reason = "stage-1: PT_INTERP (interpretador) nao existe no aparelho";
             return 0;
         }
         out->interp_found = 1;
@@ -245,7 +252,8 @@ static long ld_read_blob(const char* path, uint64_t* out_len) {
     sr.out.size = 0; sr.out.mode = 0;
     long rc = hvcbus_call(HVC_STAT_FILE, &sr);
     if (rc != 0) {
-        lk_print("ld: stat failed: "); lk_print(path); lk_print("\n");
+        lk_print("ld: not found: "); lk_print(path); lk_print("\n");
+        lk_print("ld: dica: caminho relativo e dentro do kbox_fs. Para o cartao use /sdcard/... ou /storage/emulated/0/...\n");
         return -1;
     }
     if (sr.out.mode != 0) {
@@ -256,15 +264,16 @@ static long ld_read_blob(const char* path, uint64_t* out_len) {
         lk_print("ld: empty file: "); lk_print(path); lk_print("\n");
         return -1;
     }
-    if (sr.out.size > LD_BLOB_MAX) {
-        lk_print("ld: blob exceeds Stage-1 limit (256KB)\n");
+    if (sr.out.size > LD_EXEC_MAX) {
+        lk_print("ld: arquivo maior que o limite de 100MB\n");
         return -1;
     }
+    uint64_t want = sr.out.size > LD_BLOB_MAX ? LD_BLOB_MAX : sr.out.size;   // so o cabecalho
 
     hvc_read_bytes_req rq;
     rq.path = path;
     rq.rr.buf = g_blob;
-    rq.rr.len = sr.out.size;
+    rq.rr.len = want;
     rq.rr.off = 0;
     rq.rr.nread = 0;
 
@@ -292,6 +301,9 @@ int ld_validate(const char* path) {
     (void)elf_validate(g_blob, (size_t)len, &v);
     if (v.err != 0) {
         lk_print("ld: refused: "); lk_print(v.reason); lk_print("\n");
+        if (v.has_interp && !v.interp_found) {
+            lk_print("ld: interpretador ausente: "); lk_print(v.interp); lk_print("\n");
+        }
         return v.err;
     }
     lk_print("ld: ok AArch64 ");
@@ -306,8 +318,13 @@ int ld_validate(const char* path) {
     return 0;
 }
 
-int ld_load_and_exec(const char* path) {
-    char canon[256];
+int ld_load_and_exec(const char* line) {
+    char canon[256], pbuf[256];
+    const char* args = 0; int n = 0;
+    while (line[n] && line[n] != ' ' && n < (int)sizeof(pbuf) - 1) { pbuf[n] = line[n]; n++; }
+    pbuf[n] = 0;
+    if (line[n] == ' ') { while (line[n] == ' ') n++; if (line[n]) args = line + n; }
+    const char* path = pbuf;
     if (canonicalize(path, canon, sizeof(canon)) != 0) {
         lk_print("ld: invalid path\n");
         return ELF_EINVAL;
@@ -319,14 +336,17 @@ int ld_load_and_exec(const char* path) {
     (void)elf_validate(g_blob, (size_t)len, &v);
     if (v.err != 0) {
         lk_print("ld: refused: "); lk_print(v.reason); lk_print("\n");
+        if (v.has_interp && !v.interp_found) {
+            lk_print("ld: interpretador ausente: "); lk_print(v.interp); lk_print("\n");
+        }
         return v.err;
     }
 
-    // Pass the blob and length straight to cvm_hv.c. cvm_hv.c writes
-    // it to tmp, forks, execve's, waitpid's and unlinks tmp. It returns 0
-    // once the child has finished (and printed its exit status).
-    eipc_write_req er = { g_blob, len };
-    long rc = eipc_call(0, EIPC_SYS_EXEC_BLOB, &er);
+    // Executa o proprio arquivo (sem copiar para tmp): $ORIGIN, bibliotecas ao
+    // lado do programa e arquivos de dados continuam funcionando. O linker do
+    // Android carrega a libc. Retorna quando o filho termina.
+    eipc_exec_req er = { canon, args };
+    long rc = eipc_call(0, EIPC_SYS_EXEC_PATH, &er);
     if (rc != 0) {
         lk_print("ld: exec busy or failed\n");
         return (int)rc;

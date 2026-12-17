@@ -78,6 +78,11 @@ struct elf_verdict {
 #define PT_INTERP  3
 
 // Stage-1 blob cap. ldmain.c's static buffer.
+// Cabecalho lido para validar o ELF (os phdrs ficam no comeco do arquivo).
 #define LD_BLOB_MAX (256u * 1024u)
+// Tamanho maximo de um programa executavel: o arquivo nao e copiado para a
+// memoria, entao so o cabecalho conta no buffer. Programas dinamicos (libc do
+// Android via linker64) funcionam normalmente.
+#define LD_EXEC_MAX (100ull * 1024u * 1024u)
 
 #endif

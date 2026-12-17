@@ -20,10 +20,17 @@
 #define HVC_READ_FILE  105
 #define HVC_STAT_FILE     107
 #define HVC_READ_BYTES    108
+#define HVC_STAT_REAL     109   // stat de caminho REAL do Android (ex.: interpretador do ELF)
 
 // --- ELF Loader v1.0.0 Stage-1 (EIPC side, kernel -> hypervisor) ---
 #define EIPC_SYS_EXEC_BLOB   200
 #define EIPC_SYS_EXEC_CANCEL 201
+#define EIPC_SYS_EXEC_PATH   202   // executa direto do arquivo (sem copia), com argumentos
+
+typedef struct {
+    const char* path;   // caminho canonico dentro do fake root
+    const char* args;   // argumentos separados por espaco (ou NULL)
+} eipc_exec_req;
 
 typedef struct {
     const void* ptr;
