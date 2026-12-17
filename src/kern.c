@@ -24,7 +24,7 @@ int kern_main(long tty_fd) {
 
     gui_main();   // entra direto no Quartz OS
 
-    char buf[128];
+    static char buf[1024];
     int pos = 0;
 
     while (1) {

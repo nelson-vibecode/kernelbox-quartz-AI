@@ -11,6 +11,7 @@
 //
 // Atalhos: Super = Menu Quartz | Ctrl+Alt+T = terminal | Alt+F4 = fechar
 //          Alt+Tab = alternar janela | Esc = fechar menus
+#include "elfcheck.h"
 #include "bus.h"
 
 char** hv_environ(void);
@@ -227,10 +228,11 @@ static void fill(u32 c, int x, int y, int w, int h) { fillp(c, x * z, y * z, w *
 static void frame(u32 c, int x, int y, int w, int h) {
     fill(c, x, y, w, 1); fill(c, x, y + h - 1, w, 1); fill(c, x, y, 1, h); fill(c, x + w - 1, y, 1, h);
 }
-static void clip_all(void) { clx0 = 0; cly0 = 0; clx1 = W; cly1 = H; }
+static int fcx0, fcy0, fcx1, fcy1, frozen, dpart, dx0, dy0, dx1, dy1;   // recorte do quadro / dano parcial
+static void clip_all(void) { clx0 = fcx0; cly0 = fcy0; clx1 = fcx1; cly1 = fcy1; }
 static void clip_lu(int x, int y, int w, int h) {
     clx0 = x * z; cly0 = y * z; clx1 = (x + w) * z; cly1 = (y + h) * z;
-    if (clx0 < 0) clx0 = 0; if (cly0 < 0) cly0 = 0; if (clx1 > W) clx1 = W; if (cly1 > H) cly1 = H;
+    if (clx0 < fcx0) clx0 = fcx0; if (cly0 < fcy0) cly0 = fcy0; if (clx1 > fcx1) clx1 = fcx1; if (cly1 > fcy1) cly1 = fcy1;
 }
 static int sv0, sv1, sv2, sv3;
 static void clip_push(int x, int y, int w, int h) {
@@ -282,7 +284,7 @@ static void rtext(int x, int y, int w, u32 c, const char* s) { text(x + w - tw(s
 enum {
     A_NONE = 0, A_DESK, A_ICON, A_START, A_TASK, A_SHOWDESK, A_MAPP, A_MEXIT, A_MOFF, A_CTX,
     A_WFOCUS, A_WTITLE, A_WMIN, A_WMAX, A_WCLOSE, A_WGRIP, A_DOK, A_DNO,
-    A_TCMD, A_FUP, A_FHOME, A_FROOT, A_FSD, A_FNEW, A_FDEL, A_FREF, A_FREN, A_FCOPY, A_FCUT, A_FPASTE, A_FFILE, A_FPATH, A_FROW, A_NNEW, A_NSAVE, A_NPOS, A_CKEY,
+    A_TCMD, A_FUP, A_FHOME, A_FROOT, A_FSD, A_FNEW, A_FDEL, A_FREF, A_FREN, A_FCOPY, A_FCUT, A_FPASTE, A_FFILE, A_FPATH, A_FCTX, A_FROW, A_NNEW, A_NSAVE, A_NPOS, A_CKEY,
     A_SPAGE, A_STHEME, A_SACC, A_SWALL, A_STB, A_SCLICK, A_SSCALE, A_SCLK, A_SUTC
 };
 typedef struct { int x, y, w, h, act, arg, win; } Hit;
@@ -291,6 +293,7 @@ static int nhits, modal0;
 static int mx = -1, my = -1;
 
 static void reg(int x, int y, int w, int h, int act, int arg, int wi) {
+    if (frozen) return;                      // quadro parcial: as areas de clique continuam validas
     int x1 = x + w, y1 = y + h;
     if (x < clx0) x = clx0; if (y < cly0) y = cly0; if (x1 > clx1) x1 = clx1; if (y1 > cly1) y1 = cly1;
     if (x1 <= x || y1 <= y || nhits >= 1024) return;
@@ -421,7 +424,7 @@ static void win_cont(const Win* w, int* cx, int* cy, int* cw, int* ch) { *cx = w
 
 // ===================== estado global da interface =====================
 static char fsroot[260], homedir[280], cfgpath[300], cwd[256];
-static int dirty = 1, quit_gui = 0, menu = 0, ctx_x, ctx_y;
+static int dirty = 1, quit_gui = 0, menu = 0, ctx_x, ctx_y, ctx_kind, ctx_win = -1;
 static int dlg = 0, dlg_arg = 0; static char dlg_name[48];
 static int drag = 0, drag_win = -1, drag_dx, drag_dy;
 static int sel_icon = -1;
@@ -517,13 +520,6 @@ static int path_is_ext(const char* p) {
     return starts_dir(p, "/sdcard") || starts_dir(p, "/storage") ||
            starts_dir(p, "/mnt/sdcard") || starts_dir(p, "/mnt/user");
 }
-static int is_elf_file(const char* p) {
-    long fd = sc6(N_OPENAT, AT_FDCWD_, (long)p, 0, 0, 0, 0);
-    if (fd < 0) return 0;
-    u8 m[4]; long n = sc(N_READ, fd, (long)m, 4, 0);
-    sc(N_CLOSE, fd, 0, 0, 0);
-    return n == 4 && m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
-}
 static void shq(char* d, const char* s, int cap) {      // 'texto' seguro para o sh
     scat(d, "'", cap);
     for (; *s; s++) {
@@ -532,7 +528,7 @@ static void shq(char* d, const char* s, int cap) {      // 'texto' seguro para o
     }
     scat(d, "'", cap);
 }
-static int wrap_ext_exec(const char* cmd, char* out, int cap) {
+static int wrap_ext_exec(Term* t, const char* cmd, char* out, int cap) {
     char w[256]; int n = 0, j = 0;
     while (cmd[n] == ' ') n++;
     // "exec programa" (como no shell kern) vale o mesmo que "programa"
@@ -551,7 +547,14 @@ static int wrap_ext_exec(const char* cmd, char* out, int cap) {
         if (slen(full) > 1) scat(full, "/", sizeof full);
         scat(full, q, sizeof full);
     }
-    if (!path_is_ext(full) || !is_elf_file(full)) return 0;
+    int is_path = 0; for (const char* c = w; *c; c++) if (*c == '/') is_path = 1;
+    if (!is_path && !path_is_ext(full)) return 0;       // comando do PATH: e com o sh
+    static char rep[1600];
+    int r = elf_check(full, rep, sizeof rep);
+    if (r == 1) return 0;                               // script ou inexistente: e com o sh
+    if (t) t_say(t, rep);
+    if (r < 0) return -1;                               // nao executa o que daria SIGILL
+    if (!path_is_ext(full)) return 0;
     int k = slen(full); while (k > 0 && full[k - 1] != '/') k--;
     char dir[300]; int dl = k > 1 ? k - 1 : 1;
     for (int i = 0; i < dl; i++) dir[i] = full[i];
@@ -568,13 +571,14 @@ static int wrap_ext_exec(const char* cmd, char* out, int cap) {
     scat(out, "; cd ", cap);                                      shq(out, dir, cap);
     scat(out, "; LD_LIBRARY_PATH=\"$d:$LD_LIBRARY_PATH\" \"$d\"/", cap); shq(out, name, cap);
     scat(out, rest, cap);
-    scat(out, "; r=$?; rm -rf \"$d\"; exit $r", cap);
+    scat(out, "; r=$?; [ $r = 132 ] && echo '[quartz] SIGILL dentro do programa'; rm -rf \"$d\"; exit $r", cap);
     return 1;
 }
 
 static void shell(Term* t, const char* cmd) {
     char wrapped[1500];
-    int ext = wrap_ext_exec(cmd, wrapped, sizeof wrapped);
+    int ext = wrap_ext_exec(t, cmd, wrapped, sizeof wrapped);
+    if (ext < 0) return;
     if (ext) cmd = wrapped;
     int p[2];
     if (sc(N_PIPE2, (long)p, 02000000, 0, 0) < 0) { if (t) t_say(t, "erro no pipe"); return; }
@@ -1378,15 +1382,21 @@ static void draw_start(void) {
     }
 }
 static const char* const cnames[5] = { "Novo terminal", "Arquivos", "Personalizar", "Configurações de tela", "Atualizar" };
+static const char* const fcn[6] = { "Abrir", "Renomear", "Copiar", "Recortar", "Colar", "Apagar" };
+static const int fca[6] = { A_FROW, A_FREN, A_FCOPY, A_FCUT, A_FPASTE, A_FDEL };
+static const char* const dcn[4] = { "Colar", "Nova pasta", "Novo arquivo", "Atualizar" };
+static const int dca[4] = { A_FPASTE, A_FNEW, A_FFILE, A_FREF };
 static void draw_ctx(void) {
-    int w = 140, rh = 13, h = 5 * rh + 4, x = ctx_x, y = ctx_y;
+    int n = ctx_kind == 1 ? 6 : ctx_kind == 2 ? 4 : 5;
+    const char* const* nm = ctx_kind == 1 ? fcn : ctx_kind == 2 ? dcn : cnames;
+    int w = 140, rh = 13, h = n * rh + 4, x = ctx_x, y = ctx_y;
     if (x + w > LW) x = LW - w; if (y + h > ay1()) y = ay1() - h; if (x < 0) x = 0; if (y < ay0()) y = ay0();
     fill(T.line, x, y, w, h); fill(T.menu, x + 1, y + 1, w - 2, h - 2);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < n; i++) {
         int iy = y + 2 + i * rh;
         if (over(x + 1, iy, w - 2, rh)) fill(T.hover, x + 1, iy, w - 2, rh);
-        text(x + 8, iy + 3, T.fg, cnames[i]);
-        reg((x + 1) * z, iy * z, (w - 2) * z, rh * z, A_CTX, i, -1);
+        text(x + 8, iy + 3, T.fg, nm[i]);
+        reg((x + 1) * z, iy * z, (w - 2) * z, rh * z, ctx_kind ? A_FCTX : A_CTX, i, -1);
     }
 }
 static void draw_dlg(void) {
@@ -1410,24 +1420,162 @@ static void draw_dlg(void) {
 
 // ===================== quadro completo =====================
 static int cur_on, curx, cury;
-static void cursor_xor(int x, int y) {
-    flush();
-    u32 sd = dst, sg = ggc; int a = clx0, b = cly0, c = clx1, d = cly1;
-    clip_all(); dst = win; ggc = xgc;
-    for (int i = 0; i < 12; i++) rectp(x, y + i * z, (i < 9 ? i + 1 : 13 - i) * z, z);
-    flush();
-    dst = sd; ggc = sg; clx0 = a; cly0 = b; clx1 = c; cly1 = d;
+static u8 evq[64][32]; static int evn;
+// ---- xframe: quadros sem piscar e sincronizados com o servidor ----
+// 1) o quadro (com o cursor) vai para a janela em UMA copia por regiao, sem estados intermediarios;
+// 2) a janela nao tem fundo (o servidor nunca a "limpa" sozinho);
+// 3) depois de cada quadro espera o servidor terminar (xsync), sem acumular quadros.
+static int own_cursor = 1, xerr;
+static void xsync(void) {
+    u32 q[1] = { 43 | 1 << 16 }; wr(q, 4);                    // GetInputFocus: ida e volta
+    for (;;) {
+        u8 h[32];
+        if (rd(h, 32)) return;
+        if (h[0] == 1) return;                                // resposta chegou
+        if (h[0] == 0) { xerr = 1; continue; }                // erro: guarda
+        if (evn && (h[0] & 0x7f) == 6 && (evq[evn - 1][0] & 0x7f) == 6) { memcpy(evq[evn - 1], h, 32); continue; }  // junta movimentos
+        if (evn < 64) { memcpy(evq[evn], h, 32); evn++; }
+    }
 }
-static void cursor_hide(void) { if (cur_on) { cursor_xor(curx, cury); cur_on = 0; } }
-static void cursor_show(void) { if (mx >= 0 && !cur_on) { curx = mx; cury = my; cursor_xor(curx, cury); cur_on = 1; } }
-static void present(void) {
-    flush();
-    u32 q[7] = { 62 | 7 << 16, pix, win, gc, 0, 0, (u32)W | (u32)H << 16 };
-    wr(q, 28); cur_on = 0; cursor_show();
+// ---- cursor proprio ----
+// O cursor do X11 fica INVISIVEL (cursor 1x1 sem pixels) e o Quartz desenha a sua seta.
+// Sem piscar: a seta e desenhada no buffer (pix) so por um instante; a area (quadro novo,
+// cursor antigo apagado e cursor novo) vai para a janela numa unica copia por regiao,
+// e depois o que estava no buffer e restaurado. A janela nunca mostra um estado intermediario.
+// Se o servidor recusar o cursor invisivel, mantem a seta do sistema (left_ptr).
+#define CUR_COLS 12
+#define CUR_ROWS 18
+static const char* const cur_bmp[CUR_ROWS] = {      // '#' contorno, '.' preenchimento
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#......#####",
+    "#...#..#    ",
+    "#..# #..#   ",
+    "#.#  #..#   ",
+    "##    #..#  ",
+    "#     #..#  ",
+    "       ##   ",
+};
+#define CUR_MAXR 64
+static u16 cr_blk[CUR_MAXR][4], cr_wht[CUR_MAXR][4];
+static int n_blk, n_wht, cur_z, cur_depth, curw, curh;
+static u32 cpix, cgc;                                         // pixmap de apoio e GC do cursor
+
+static void setup_cursor(void) {
+    cpix = idbase + 6; cgc = idbase + 7;
+    u32 src = idbase + 8, sgc = idbase + 9, cur = idbase + 5;
+    u32 mkc[6] = { 55 | 6 << 16, cgc, win, 0x10004, 0, 0 };
+    u32 pm[4] = { 53 | 1u << 8 | 4 << 16, src, win, 1 | 1 << 16 };        // pixmap 1x1, 1 bit
+    u32 g1[5] = { 55 | 5 << 16, sgc, src, 4, 0 };                         // fg = 0
+    u32 pf[5] = { 70 | 5 << 16, src, sgc, 0, 1 | 1 << 16 };               // pinta o pixel com 0
+    u32 cc[8] = { 93 | 8 << 16, cur, src, src, 0, 0, 0, 0 };              // fonte = mascara = vazio
+    u32 fg_[2] = { 60 | 2 << 16, sgc }, fp_[2] = { 54 | 2 << 16, src };
+    u32 ch[4] = { 2 | 4 << 16, win, 0x4000, cur };
+    xerr = 0;
+    wr(mkc, 24); wr(pm, 16); wr(g1, 20); wr(pf, 20); wr(cc, 32); wr(fg_, 8); wr(fp_, 8); wr(ch, 16);
+    xsync();
+    if (!xerr) { own_cursor = 1; return; }
+    // o servidor recusou: usa a seta do sistema (fonte "cursor", glifo left_ptr)
+    u32 font = idbase + 4;
+    u32 of[5] = { 45 | 5 << 16, font, 6, 'c' | 'u' << 8 | 'r' << 16 | (u32)'s' << 24, 'o' | 'r' << 8 };
+    u32 gc_[8] = { 94 | 8 << 16, cur, font, font, 68 | 69u << 16, 0, 0xffffu << 16, 0xffffu | 0xffffu << 16 };
+    xerr = 0; wr(of, 20); wr(gc_, 32); wr(ch, 16); xsync();
+    own_cursor = xerr ? 1 : 0;
 }
+// (re)cria o pixmap de apoio e os retangulos da seta quando a escala (z) ou a profundidade mudam
+static void cur_prepare(void) {
+    if (cur_z == z && cur_depth == depth) return;
+    if (cur_z) { u32 f[2] = { 54 | 2 << 16, cpix }; wr(f, 8); }
+    u32 mp[4] = { 53 | (u32)depth << 8 | 4 << 16, cpix, win, (u32)(CUR_COLS * z) | (u32)(CUR_ROWS * z) << 16 };
+    wr(mp, 16);
+    n_blk = n_wht = 0;
+    for (int r = 0; r < CUR_ROWS; r++) {
+        const char* s = cur_bmp[r];
+        for (int c = 0; s[c]; ) {
+            char k = s[c]; int e = c;
+            while (s[e] == k) e++;
+            if (k == '#' && n_blk < CUR_MAXR) { u16* q = cr_blk[n_blk++]; q[0] = (u16)(c * z); q[1] = (u16)(r * z); q[2] = (u16)((e - c) * z); q[3] = (u16)z; }
+            if (k == '.' && n_wht < CUR_MAXR) { u16* q = cr_wht[n_wht++]; q[0] = (u16)(c * z); q[1] = (u16)(r * z); q[2] = (u16)((e - c) * z); q[3] = (u16)z; }
+            c = e;
+        }
+    }
+    cur_z = z; cur_depth = depth;
+}
+
+typedef struct { int x0, y0, x1, y1; } Rc;
+static Rc rc_clamp(Rc r) {
+    if (r.x0 < 0) r.x0 = 0; if (r.y0 < 0) r.y0 = 0;
+    if (r.x1 > W) r.x1 = W; if (r.y1 > H) r.y1 = H;
+    return r;
+}
+static int rc_ok(Rc r) { return r.x1 > r.x0 && r.y1 > r.y0; }
+static int rc_touch(Rc a, Rc b) { return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1; }
+
+static u32 cq[512]; static int cqn;                           // pedidos montados e enviados de uma vez
+static void cq_put(const u32* p, int n) { for (int i = 0; i < n && cqn < 512; i++) cq[cqn++] = p[i]; }
+static void cq_copy(u32 s, u32 d, int sx, int sy, int dx, int dy, int w, int h) {
+    u32 q[7] = { 62 | 7 << 16, s, d, gc, (u32)(u16)sx | (u32)(u16)sy << 16, (u32)(u16)dx | (u32)(u16)dy << 16, (u32)w | (u32)h << 16 };
+    cq_put(q, 7);
+}
+static void cq_rects(u32 col, u16 (*r)[4], int n, int ox, int oy) {
+    u32 g[4] = { 56 | 4 << 16, cgc, 4, px(col) }; cq_put(g, 4);
+    u32 h[3] = { 70 | (u32)(3 + 2 * n) << 16, pix, cgc }; cq_put(h, 3);
+    for (int i = 0; i < n; i++) {
+        u32 a[2] = { (u32)(u16)(r[i][0] + ox) | (u32)(u16)(r[i][1] + oy) << 16, (u32)r[i][2] | (u32)r[i][3] << 16 };
+        cq_put(a, 2);
+    }
+}
+
+// Envia para a janela a regiao (x0,y0)-(x1,y1) do buffer, junto com o cursor.
+// Regiao vazia (0,0,0,0) = so atualiza o cursor.
+static void present_rect(int x0, int y0, int x1, int y1) {
+    flush();
+    int show = own_cursor && mx >= 0;
+    Rc rs[3]; int n = 0;
+    Rc r = { x0, y0, x1, y1 }; r = rc_clamp(r);
+    if (rc_ok(r)) rs[n++] = r;
+    Rc nb = { mx, my, mx + CUR_COLS * z, my + CUR_ROWS * z }; nb = rc_clamp(nb);
+    int nbok = show && rc_ok(nb);
+    if (nbok) rs[n++] = nb;
+    if (cur_on) { Rc ob = { curx, cury, curx + curw, cury + curh }; ob = rc_clamp(ob); if (rc_ok(ob)) rs[n++] = ob; }
+    for (int i = 0; i < n; i++)                               // junta regioes que se tocam: cada pixel vai uma vez so
+        for (int j = i + 1; j < n; ) {
+            if (rc_touch(rs[i], rs[j])) {
+                if (rs[j].x0 < rs[i].x0) rs[i].x0 = rs[j].x0; if (rs[j].y0 < rs[i].y0) rs[i].y0 = rs[j].y0;
+                if (rs[j].x1 > rs[i].x1) rs[i].x1 = rs[j].x1; if (rs[j].y1 > rs[i].y1) rs[i].y1 = rs[j].y1;
+                rs[j] = rs[--n]; j = i + 1;
+            } else j++;
+        }
+    cqn = 0;
+    if (nbok) {
+        cur_prepare();
+        cq_copy(pix, cpix, nb.x0, nb.y0, nb.x0 - mx, nb.y0 - my, nb.x1 - nb.x0, nb.y1 - nb.y0);   // guarda o que a seta cobre
+        cq_rects(0x000000, cr_blk, n_blk, mx, my);
+        cq_rects(0xffffff, cr_wht, n_wht, mx, my);
+    }
+    for (int i = 0; i < n; i++) cq_copy(pix, win, rs[i].x0, rs[i].y0, rs[i].x0, rs[i].y0, rs[i].x1 - rs[i].x0, rs[i].y1 - rs[i].y0);
+    if (nbok) cq_copy(cpix, pix, nb.x0 - mx, nb.y0 - my, nb.x0, nb.y0, nb.x1 - nb.x0, nb.y1 - nb.y0);   // buffer volta ao normal
+    if (cqn) wr(cq, 4 * cqn);
+    cur_on = show; curx = mx; cury = my; curw = CUR_COLS * z; curh = CUR_ROWS * z;
+    xsync();
+}
+static void present(void) { present_rect(0, 0, W, H); }
 static int hov_i = -1;
 static void draw_all(void) {
-    flush(); dst = pix; ggc = gc; nhits = 0; modal0 = 0; clip_all();
+    int part = !dirty && dpart;                  // so mudou o destaque do mouse: refaz so aquela area
+    if (part) { fcx0 = dx0 < 0 ? 0 : dx0; fcy0 = dy0 < 0 ? 0 : dy0; fcx1 = dx1 > W ? W : dx1; fcy1 = dy1 > H ? H : dy1; frozen = 1; }
+    else { fcx0 = 0; fcy0 = 0; fcx1 = W; fcy1 = H; frozen = 0; nhits = 0; }
+    dpart = 0;
+    flush(); dst = pix; ggc = gc; modal0 = 0; clip_all();
     wallpaper();
     reg(0, 0, W, H, A_DESK, 0, -1);
     desk_icons();
@@ -1435,7 +1583,8 @@ static void draw_all(void) {
     draw_taskbar();
     if (menu == 1) draw_start(); else if (menu == 2) draw_ctx();
     if (dlg) draw_dlg();
-    present();
+    present_rect(fcx0, fcy0, fcx1, fcy1);
+    frozen = 0; fcx0 = 0; fcy0 = 0; fcx1 = W; fcy1 = H; clip_all();
     hov_i = find_hit(mx, my);
 }
 
@@ -1454,7 +1603,6 @@ static u32 keysym(const u8* e) {
     if (k >= 0x1000000) k -= 0x1000000;
     return k;
 }
-static u8 evq[64][32]; static int evn;
 static int pop_ev(u8* e) {
     if (!evn) return 0;
     memcpy(e, evq[0], 32); memmove(evq[0], evq[1], (evn - 1) * 32); evn--; return 1;
@@ -1564,6 +1712,13 @@ static void do_act(int act, int arg, int wi, int bx, int by, u32 t) {
         if (f->sel < 0 || seq(f->e[f->sel].name, "..")) { scpy(f->msg, "Selecione um item para apagar", sizeof f->msg); break; }
         dlg = 2; dlg_arg = wi; scpy(dlg_name, f->e[f->sel].name, sizeof dlg_name); break;
     }
+    case A_FCTX: {
+        int cw = ctx_win; menu = 0;
+        if (cw < 0 || !wins[cw].used || wins[cw].app != AP_FILES) break;
+        if (ctx_kind == 1) { if (arg == 0) fm_open_sel(cw); else do_act(fca[arg], 0, cw, bx, by, t); }
+        else do_act(dca[arg], 0, cw, bx, by, t);
+        break;
+    }
     case A_FROW: { FM* f = &fms[wins[wi].inst]; if (f->sel == arg || dbl) { f->sel = arg; fm_open_sel(wi); } else f->sel = arg; break; }
     case A_NNEW: { NP* n = &nps[wins[wi].inst]; if (n->dirty) np_save(n); n->len = 0; n->cur = 0; n->buf[0] = 0; n->path[0] = 0; n->dirty = 0; n->scroll = 0; n->msg[0] = 0; break; }
     case A_NSAVE: np_save(&nps[wins[wi].inst]); break;
@@ -1590,7 +1745,7 @@ static void do_act(int act, int arg, int wi, int bx, int by, u32 t) {
 static void on_press(int button, int x, int y, u32 t) {
     mx = x; my = y;
     { u32 f[3] = { 42 | 2 << 8 | 3 << 16, win, 0 }; wr(f, 12); }
-    if (dirty) { draw_all(); dirty = 0; }
+    if (dirty || dpart) { draw_all(); dirty = 0; }
     int hi = find_hit(x, y);
     if (button == 4 || button == 5) {
         if (hi < 0 || hits[hi].win < 0) return;
@@ -1606,11 +1761,17 @@ static void on_press(int button, int x, int y, u32 t) {
     if (hi < 0) { if (menu) { menu = 0; dirty = 1; } return; }
     Hit h = hits[hi];
     if (menu) {
-        int mc = h.act == A_MAPP || h.act == A_MEXIT || h.act == A_MOFF || h.act == A_CTX || h.act == A_START;
+        int mc = h.act == A_MAPP || h.act == A_MEXIT || h.act == A_MOFF || h.act == A_CTX || h.act == A_FCTX || h.act == A_START;
         if (!mc) { menu = 0; dirty = 1; return; }
     }
     if (button == 3) {
-        if (!dlg && (h.act == A_DESK || h.act == A_ICON)) { menu = 2; ctx_x = x / z; ctx_y = y / z; dirty = 1; }
+        if (dlg) return;
+        if (h.win >= 0 && wins[h.win].used && wins[h.win].app == AP_FILES && (h.act == A_FROW || h.act == A_WFOCUS)) {
+            FM* f = &fms[wins[h.win].inst];
+            if (h.act == A_FROW) { f->sel = h.arg; ctx_kind = 1; } else ctx_kind = 2;
+            win_focus(h.win); ctx_win = h.win; menu = 2; ctx_x = x / z; ctx_y = y / z; dirty = 1; return;
+        }
+        if (h.act == A_DESK || h.act == A_ICON) { ctx_kind = 0; ctx_win = -1; menu = 2; ctx_x = x / z; ctx_y = y / z; dirty = 1; }
         return;
     }
     if (button != 1) return;
@@ -1639,7 +1800,19 @@ static void on_motion(int x, int y) {
     if (ni != hov_i) {
         int a0 = hov_i >= 0 && hov_i < nhits ? hits[hov_i].act : A_NONE, a1 = ni >= 0 ? hits[ni].act : A_NONE;
         #define HL(a) ((a) != A_NONE && (a) != A_DESK && (a) != A_WFOCUS && (a) != A_WTITLE && (a) != A_NPOS)
-        if (HL(a0) || HL(a1)) dirty = 1;
+        if (HL(a0) || HL(a1)) {
+            if (dirty) { /* ja vai redesenhar tudo */ }
+            else {
+                int m = 4 * z, ids[2] = { hov_i, ni };
+                for (int q = 0; q < 2; q++) {
+                    int i = ids[q];
+                    if (i < 0 || i >= nhits || !HL(hits[i].act)) continue;
+                    int x0 = hits[i].x - m, y0 = hits[i].y - m, x1 = hits[i].x + hits[i].w + m, y1 = hits[i].y + hits[i].h + m;
+                    if (!dpart) { dx0 = x0; dy0 = y0; dx1 = x1; dy1 = y1; dpart = 1; }
+                    else { if (x0 < dx0) dx0 = x0; if (y0 < dy0) dy0 = y0; if (x1 > dx1) dx1 = x1; if (y1 > dy1) dy1 = y1; }
+                }
+            }
+        }
         #undef HL
         hov_i = ni;
     }
@@ -1729,7 +1902,7 @@ static int x_open(void) {
     root = *(u32*)sr; white = *(u32*)(sr + 8); black = *(u32*)(sr + 12);
     W = *(u16*)(sr + 20); H = *(u16*)(sr + 22); depth = sr[38];
     win = idbase; gc = idbase + 1; xgc = idbase + 2; pix = idbase + 3; ggc = gc;
-    u32 cw[10] = { 1 | 10 << 16, win, root, 0, (u32)W | (u32)H << 16, 1 << 16, 0, 0x802, black, 0x804d };
+    u32 cw[10] = { 1 | 10 << 16, win, root, 0, (u32)W | (u32)H << 16, 1 << 16, 0, 0x801, 0, 0x804d };   // fundo: None
     u32 rootev[4] = { 2 | 4 << 16, root, 0x800, 0x20000 };
     u32 map[2] = { 8 | 2 << 16, win };
     u32 mkgc[6] = { 55 | 6 << 16, gc, win, 0x10004, white, 0 };
@@ -1742,6 +1915,7 @@ static int x_open(void) {
 
 void gui_main(void) {
     if (x_open()) { eipc_print("gui: sem conexao X11 (abra o XSDL; export DISPLAY=127.0.0.1:0)\n"); if (xfd >= 0) sc(N_CLOSE, xfd, 0, 0, 0); return; }
+    setup_cursor();
     mx = -1; my = -1; quit_gui = 0; menu = 0; dlg = 0; dirty = 1; nz = 0; focus = -1;
     for (int i = 0; i < MAXW; i++) wins[i].used = 0;
     for (int i = 0; i < 3; i++) { terms[i].used = 0; fms[i].used = 0; nps[i].used = 0; }
@@ -1781,9 +1955,9 @@ void gui_main(void) {
             }
         }
         if (!quit_gui && !evn && poll_fd(xfd, 0) <= 0) {
-            if (dirty) { draw_all(); dirty = 0; need_present = 0; }
+            if (dirty || dpart) { draw_all(); dirty = 0; need_present = 0; }
             else if (need_present) { present(); need_present = 0; }
-            else if (mx >= 0 && (!cur_on || curx != mx || cury != my)) { cursor_hide(); cursor_show(); }
+            else if (own_cursor && mx >= 0 && (!cur_on || curx != mx || cury != my)) present_rect(0, 0, 0, 0);   // so o cursor andou
         }
     }
     sc(N_CLOSE, xfd, 0, 0, 0);

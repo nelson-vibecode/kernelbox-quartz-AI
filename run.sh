@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 bash ./build.sh
 bash ./build_apps.sh || echo "[!] apps/ nao compilou (o Quartz roda mesmo assim)"
 bash ./build_native.sh || echo "[!] native/ nao compilou (precisa do NDK; o Quartz roda mesmo assim)"
+if [ -x "$HOME/kbox_fs/bin/appimage" ]; then echo "[+] appimage pronto"; fi
 cp kbox_system "$HOME/kbox_system"
 chmod +x "$HOME/kbox_system"
 export DISPLAY="${DISPLAY:-127.0.0.1:0}"

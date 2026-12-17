@@ -53,7 +53,7 @@ typedef unsigned long size_t_;
       __asm__ volatile("svc 0" : "+r"(r0) : "r"(r7), "r"(r1), "r"(r2) : "memory");
       return r0;
   }
-  __asm__(".global _start\n_start:\n  mov r0, sp\n  bic sp, sp, #7\n  bl _kb_start\n");
+  __asm__(".text\n.arm\n.global _start\n.type _start, %function\n_start:\n  mov r0, sp\n  bic sp, sp, #7\n  bl _kb_start\n");
 #elif defined(__x86_64__)
   #define SYS_write 1
   #define SYS_exit  60

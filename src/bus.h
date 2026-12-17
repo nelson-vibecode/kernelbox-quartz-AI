@@ -20,6 +20,7 @@
 #define HVC_READ_FILE  105
 #define HVC_STAT_FILE     107
 #define HVC_READ_BYTES    108
+#define HVC_ELF_CHECK     110   // diagnostico do ELF antes do exec
 #define HVC_STAT_REAL     109   // stat de caminho REAL do Android (ex.: interpretador do ELF)
 
 // --- ELF Loader v1.0.0 Stage-1 (EIPC side, kernel -> hypervisor) ---

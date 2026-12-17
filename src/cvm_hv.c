@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "bus.h"
+#include "elfcheck.h"
 
 void kbox_main(void);
 
@@ -220,7 +221,10 @@ static int build_full(const char* path, char* full, size_t cap) {
     if (!path || path[0] != '/' || path_has_dotdot(path)) return -1;
     if (is_external_path(path)) return h_cat(full, cap, path, NULL);
     if (h_streq(path, "/")) return h_cat(full, cap, FAKE_ROOT, NULL);
-    return h_cat(full, cap, FAKE_ROOT, path);
+    if (h_cat(full, cap, FAKE_ROOT, path) != 0) return -1;
+    if (is_mounted_path(path) && sc6(NR_faccessat, AT_FDCWD, (long)full, 0, 0, 0, 0) != 0)
+        return h_cat(full, cap, path, NULL);
+    return 0;
 }
 
 // ===================== arquivos =====================
@@ -507,20 +511,30 @@ static void print_errno(long e) {
 // cartao (emulated/0) sao copiados, executados e apagados automaticamente.
 static long do_exec_path(const char* path, const char* args) {
     if (process_lock) return -EAGAIN_;
-    char full[512], abuf[256];
+    static char abuf[1024];
+    static char* argv[66];
+    char full[512];
     if (build_full(path, full, sizeof(full)) != 0) return -EINVAL_;
     int ext = is_external_path(path);
-    char* argv[18]; int ac = 0;
+    int ac = 0;
     argv[ac++] = full;
     if (args) {
-        int n = 0; while (args[n] && n < (int)sizeof(abuf) - 1) { abuf[n] = args[n]; n++; }
-        abuf[n] = 0;
-        for (char* p = abuf; *p && ac < 16; ) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            argv[ac++] = p;
-            while (*p && *p != ' ') p++;
-            if (*p) *p++ = 0;
+        if (h_cat(abuf, sizeof(abuf), args, NULL) != 0) { err("exec: argumentos longos demais\n"); return -EINVAL_; }
+        char* r = abuf; char* w = abuf;         // tira as aspas no proprio buffer
+        for (;;) {
+            while (*r == ' ') r++;
+            if (!*r) break;
+            if (ac >= 65) { err("exec: mais de 64 argumentos\n"); return -EINVAL_; }
+            argv[ac++] = w;
+            char q = 0;
+            while (*r && (q || *r != ' ')) {
+                if (!q && (*r == '"' || *r == '\'')) q = *r++;
+                else if (*r == q) { q = 0; r++; }
+                else *w++ = *r++;
+            }
+            if (q) { err("exec: aspas sem fechar\n"); return -EINVAL_; }
+            if (*r) r++;
+            *w++ = 0;
         }
     }
     argv[ac] = NULL;
@@ -554,7 +568,12 @@ static long do_exec_path(const char* path, const char* args) {
     if (ext) ext_cleanup();
     if (w < 0)                       out("[CVMpipe] wait failed\n");
     else if ((status & 0x7f) == 0) { out("[CVMpipe] exited with status "); out_int((status >> 8) & 0xff); out("\n"); }
-    else                           { out("[CVMpipe] killed by signal "); out_int(status & 0x7f); out("\n"); }
+    else {
+        out("[CVMpipe] killed by signal "); out_int(status & 0x7f); out("\n");
+        if ((status & 0x7f) == 4)
+            out("[CVMpipe] SIGILL: os cabecalhos passaram, a instrucao invalida esta no CODIGO do programa\n"
+                "          (CPU sem a extensao usada, _start sem exit, ou entrada ARM/Thumb errada)\n");
+    }
     return 0;
 }
 static long do_exec_blob(const void* blob, uint64_t len) {
@@ -658,6 +677,14 @@ long cvm_trap_bus(int mode, uint64_t num, void* req) {
                 if (!r || !r->path) return -1;
                 return do_stat_file(r->path, &r->out);
             }
+            case HVC_ELF_CHECK: {
+                static char rep[1600];
+                char full[512];
+                if (!req || build_full((const char*)req, full, sizeof(full)) != 0) { out("ld: caminho invalido (\"..\" nao e aceito)\n"); return -1; }
+                int r = elf_check(full, rep, sizeof(rep));
+                out(rep);
+                return r == 0 ? 0 : -1;
+            }
             case HVC_STAT_REAL: {
                 hvc_stat_req* r = (hvc_stat_req*)req;
                 if (!r || !r->path || r->path[0] != '/') return -1;
@@ -704,6 +731,10 @@ long cvm_trap_bus(int mode, uint64_t num, void* req) {
 __attribute__((used, noreturn)) void _hv_start(long* sp) {
     long argc = sp[0];
     g_envp = (char**)(sp + 1 + argc + 1);
+    long* aux = (long*)g_envp;
+    while (*aux) aux++;
+    for (aux++; aux[0]; aux += 2)
+        if (aux[0] == 6 /*AT_PAGESZ*/) g_pagesz = aux[1];
     out("[CVMpipe] Quartz 1.4 Hypervisor (ELF Loader v1.0.0 Stage-1)\n");
     kbox_main();
     sc3(NR_exit_group, 0, 0, 0);
